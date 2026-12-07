@@ -1,0 +1,30 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'csv'
+
+require 'whatlanguage'
+
+languages = Hash.new(0)
+reasons = Hash.new(0)
+paris = { true => 0, false => 0 }
+
+wl = WhatLanguage.new
+
+CSV.open('results_qwen3-4b.csv', headers: true).each do |row|
+  text = row['result'].split('</think>').last
+
+  result = wl.detect(text)
+
+  languages[result.iso] += 1
+
+  puts "#{result.iso} #{result.language} #{text}" if result.iso != :en
+
+  reasons[row['done_reason']] += 1
+
+  paris[text.include?('paris')] += 1
+end
+
+puts "Languages ...: #{languages.inspect}"
+puts "Done reason .: #{reasons.inspect}"
+puts "Paris .......: #{paris.inspect}"

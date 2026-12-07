@@ -1,0 +1,122 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'json'
+require 'csv'
+
+MODEL = 'qwen3-4b'
+# MODEL='qwen3-0.6b'
+
+def human_duration(duration_in_seconds)
+  n = duration_in_seconds.round
+  parts = []
+  [60, 60, 24].each do |d|
+    n, r = n.divmod d
+    parts << r
+    break if n.zero?
+  end
+  parts << n unless n.zero?
+  pairs = parts.reverse.zip(%w[d h m s][-parts.size..])
+
+  r = []
+  r << pairs.shift
+  r << pairs.shift if pairs[0] && pairs[0][0].positive?
+
+  r.join
+end
+
+def run(cmd, can_fail: false)
+  r = system(cmd)
+  return if r || can_fail
+
+  puts "Failed: #{cmd}"
+  exit 1
+end
+
+def start_server(args)
+  run("eullm serve --daemon --port 11435 --pidfile /tmp/eullm.pid --no-ui --rust-debug --batch-size 1 #{args}")
+end
+
+def stop_server(can_fail: true)
+  run('killall -9 -q eullm', can_fail)
+end
+
+def clean(text)
+  text = text.downcase.gsub(/\s+/, ' ')
+
+  if text.include?('</think>')
+    text.split('</think>').last
+  else
+    text
+  end
+end
+
+def run_query(t)
+  FileUtils.rm_f('output.json')
+
+  q = {
+    'model' => MODEL,
+    'messages' => [{ 'role' => 'user', 'content' => 'what is the capital of france' }],
+    'temperature' => t,
+    'stream' => false
+  }.to_json
+
+  run "curl -X POST http://localhost:11435/api/chat -H 'Content-Type: application/json' -s -o output.json -d '#{q}'"
+
+  json = File.read('output.json')
+  data = JSON.parse(json)
+
+  content = if data.dig('message', 'content')
+              data['message']['content'].downcase.gsub(/\s+/, ' ')
+            else
+              ''
+            end
+
+  [data['done_reason'], content]
+end
+
+system('eullm --version')
+
+QUANTS = %w[f16 q8_0 q4_0 q4_1 q5_0 q5_1 f32].freeze
+FLASH = [true, false].freeze
+TEMPERATURE = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0].freeze
+
+c = 0
+
+stop_server(true)
+
+File.open("results_#{MODEL}.csv", 'w').each do |o|
+  o.sync = true
+  o.puts %w[key value flash temperature done_reason result].to_csv
+
+  t1 = Time.now
+
+  (1..5).each do |i|
+    QUANTS.each do |k|
+      QUANTS.each do |v|
+        args = "--cache-type-k #{k} --cache-type-v #{v}"
+
+        FLASH.each do |a|
+          args += ' --no-flash-attn' unless a
+
+          puts "=== #{i} #{k} #{v} #{a}"
+          start_server(args)
+
+          TEMPERATURE.each do |t|
+            c += 1
+
+            r, s = run_query(t)
+            o.puts [k, v, a, t, r, s].to_csv
+          end
+
+          stop_server
+          sleep 5
+        end
+      end
+    end
+  end
+
+  d = Time.now - t1
+
+  puts "#{c} tests in #{human_duration(d)}"
+end
